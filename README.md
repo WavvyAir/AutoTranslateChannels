@@ -1,14 +1,16 @@
 # AutoTranslateChannels
 
-Automatically translate messages in selected Discord channels.
+Automatically translate incoming and outgoing messages in selected Discord channels.
 
-AutoTranslateChannels is an unofficial Vencord userplugin that automatically translates messages in channels you choose, while giving you control over the target language, translation behavior, caching, concurrency and original-message display.
+AutoTranslateChannels is an unofficial Vencord userplugin with separate channel lists and target languages for incoming and outgoing messages. For example, you can read Spanish messages in English and send your own messages in Spanish in the same channel.
 
 ## Features
 
-- Automatic translation in selected Discord channels
-- Replace the original message with its translation
-- Show the original message on demand
+- Automatic translation of incoming messages in selected Discord channels
+- Translate your outgoing message text before sending in selected channels
+- Independent incoming and outgoing target languages, with per-channel overrides
+- Replace the displayed message text with its translation and a **Translated** label
+- Preview the original message by hovering over the **Translated** badge
 - Translate only messages that are not already in the selected target language
 - 16 target languages
 - Minimum message length filter
@@ -128,39 +130,49 @@ After building Vencord, enable **Translate** and **AutoTranslateChannels**.
 
 AutoTranslateChannels provides the following settings:
 
-### Target Language
+### Incoming Target Language
 
-The language all translated messages should be translated into.
+The default language used to display translations in **Incoming channels**.
+
+### Outgoing Target Language
+
+The default language used to translate your messages when you press Send in **Outgoing channels**. It uses the outgoing source language configured in Translate.
+
+Turn off **Auto-Translate** in the Translate plugin to use channel-specific outgoing translation. If the translation fails, your message stays in the composer so you can retry.
 
 ### Replace Original
 
-Replace the original message with the translated text.
+Display the translation in place of the original message text in incoming channels. Replacement is local to your client and shows a **Translated** label.
 
-When enabled, the original text can be shown using the original-message control.
+Hover over the **Translated** badge or focus it with the keyboard to preview the original text.
+
+### Translated Badge Color
+
+Choose a custom color for the **Translated** badge. Select **Use Default** to restore Discord's purple tint.
 
 ### Show Label
 
-Controls whether a translation label is displayed when the original message is not replaced.
+Controls the **Translation** label when translations appear below the original. Replaced text always shows the **Translated** label.
 
 ### Translate Only Foreign Text
 
-Skip messages that already appear to be written in the selected target language.
+Skip incoming messages that already appear to be written in the incoming target language.
 
 Language detection is heuristic, especially for very short messages.
 
 ### Only New Messages
 
-Only automatically translate messages that arrive after the plugin is enabled.
+Only translate incoming messages sent after the plugin starts. Turn this off to translate older messages when you view them.
 
 ### Max Concurrent
 
-Controls how many translation requests can run simultaneously.
+Controls how many incoming translation requests can run simultaneously.
 
 This helps balance translation speed against excessive requests and possible rate limits.
 
 ### Persistent Cache
 
-Keep translations in the cache between Discord restarts.
+Keep incoming translations in the local cache between Discord restarts.
 
 ### Cache Limit
 
@@ -168,7 +180,7 @@ Controls the maximum number of cached translations.
 
 ### Minimum Length
 
-Ignore messages shorter than the configured number of characters.
+Ignore incoming messages shorter than the configured number of characters.
 
 This can help avoid unnecessary translations of short messages such as:
 
@@ -185,7 +197,7 @@ Allow messages sent by bots to be translated.
 
 ### Translate Own Messages
 
-Allow your own messages to be translated.
+Include your own messages in incoming translation. To translate your text before sending it, use **Outgoing channels**.
 
 ### Ignore Non Text
 
@@ -193,17 +205,17 @@ Skip messages that do not contain useful text.
 
 ## Channel management
 
-AutoTranslateChannels has separate channel management controls.
+In AutoTranslateChannels settings, open the channel you want to configure and click **Add current channel** under **Incoming channels** or **Outgoing channels**. Use **Remove** next to a channel to take it off that list.
 
-Use the channel context menu to enable or disable automatic translation for individual channels.
+Open the dropdown next to a channel to choose its target language. **Default** follows the corresponding **Incoming Target Language** or **Outgoing Target Language**, including future changes to that setting. A channel can use a different override in each list.
 
-Channel management is independent from the translation settings themselves.
+You can also right-click a channel and select **Enable incoming translation** or **Enable outgoing translation**. Each direction has its own list, and a channel can be on both lists.
 
 ## How translation works
 
 AutoTranslateChannels uses Vencord's existing Translate infrastructure.
 
-The plugin manages:
+For incoming messages, the plugin manages:
 
 - which channels should be translated;
 - when messages should be translated;
@@ -213,7 +225,7 @@ The plugin manages:
 - target language selection;
 - replacement of the original message.
 
-The actual translation backend is provided by Vencord's Translate system.
+For outgoing messages, the plugin sends the message text to Translate when you press Send. Discord posts the translated text in the selected channel, using the existing reply and attachment information.
 
 ## Privacy
 
@@ -225,12 +237,14 @@ If you use the plugin with private or sensitive conversations, make sure you und
 
 ### External Translation Services
 
-Translations are performed by the Vencord `Translate` plugin using the translation provider configured by the user (Google Translate, DeepL, or Kagi). Message content sent for translation may be transmitted to the selected external translation provider. Please review the provider's privacy policy before using this plugin with private or sensitive conversations.
+Vencord's `Translate` plugin sends eligible incoming text and outgoing text you submit to the configured provider (Google Translate, DeepL, or Kagi). Incoming and outgoing translation can include text from private channels you add to either list. With **Persistent Cache** enabled, the plugin stores original incoming text and its translations locally between restarts.
 
 ## Current limitations
 
-- Reply-preview translation is currently **not supported**.
-- Embed translation is currently disabled.
+- Reply previews and embeds remain in their original language.
+- Outgoing translation applies when you send a new message. Edits use Discord's regular edit flow.
+- A send to two channels is translated only when both channels have outgoing translation enabled and use the same target language.
+- If Discord changes its message renderer and replacement becomes unavailable, translations can still appear below the original message.
 - "Translate Only Foreign Text" uses heuristic language detection. Very short, ambiguous text, names, abbreviations and slang may not always be detected correctly.
 - The plugin relies on Vencord and Discord internals. Discord or Vencord updates may break functionality and require an update.
 - Custom Vencord plugins require a Vencord source build.
@@ -269,11 +283,15 @@ Check that:
 
 1. **Translate** is enabled.
 2. **AutoTranslateChannels** is enabled.
-3. The current channel is included in the translation channel list.
-4. The selected target language is correct.
-5. The message is long enough according to **Minimum Length**.
-6. **Translate Only Foreign Text** is not incorrectly skipping the message.
-7. Your translation provider/configuration in Vencord Translate is working.
+3. The current channel is on the **Incoming channels** or **Outgoing channels** list for the direction you want.
+4. The corresponding target language is correct.
+5. For incoming messages, check **Only New Messages**, **Minimum Length**, and **Translate Only Foreign Text**.
+6. For outgoing messages, turn off **Auto-Translate** in Translate and confirm its outgoing source language.
+7. Your translation provider is working in Vencord Translate.
+
+### The translation appears below the original
+
+Enable **Replace Original** in AutoTranslateChannels settings. If it is already enabled, rebuild Vencord and fully restart Discord to apply the updated message renderer patch.
 
 ### Translations are slow
 
@@ -321,6 +339,5 @@ Created as a community Vencord UserPlugin using Vencord's plugin and translation
 
 ## Links
 
-- Repository: https://github.com/GaapJagen/AutoTranslateChannels
-- Releases: https://github.com/GaapJagen/AutoTranslateChannels/releases
+- Repository: https://github.com/WavvyAir/AutoTranslateChannels
 - Vencord custom plugin documentation: https://docs.vencord.dev/installing/custom-plugins/

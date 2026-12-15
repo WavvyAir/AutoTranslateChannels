@@ -22,8 +22,10 @@ import {
     MessageStore,
     Parser,
     React,
+    Select,
     SelectedChannelStore,
     showToast,
+    Tooltip,
     UserStore,
     useStateFromStores,
 } from "@webpack/common";
@@ -34,6 +36,11 @@ const CHANNEL_STORE_KEYS = {
 };
 
 type ChannelDirection = keyof typeof CHANNEL_STORE_KEYS;
+
+const TARGET_LANGUAGE_SETTINGS = {
+    incoming: "targetLanguage",
+    outgoing: "outgoingTargetLanguage",
+} as const;
 
 const languageOptions = [
     { label: "Russian", value: "ru" },
@@ -79,6 +86,11 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show the translation instead of the original message",
         default: false,
+    },
+    translatedBadgeColor: {
+        type: OptionType.COMPONENT,
+        default: "",
+        component: TranslatedBadgeColorSetting,
     },
     translateOnlyForeignText: {
         type: OptionType.BOOLEAN,
@@ -142,8 +154,11 @@ const settings = definePluginSettings({
     },
 });
 
-const channelIds: Record<ChannelDirection, string[]> = { incoming: [], outgoing: [] };
+type ChannelTargets = Map<string, string>;
+
+const channelTargets: Partial<Record<ChannelDirection, ChannelTargets>> = {};
 const listeners = new Set<() => void>();
+let channelTargetsLoad: Promise<void> | undefined;
 
 function emitChange() {
     listeners.forEach(listener => listener());
@@ -155,25 +170,54 @@ function addListener(listener: () => void) {
 }
 
 function isEnabled(channelId: string, direction: ChannelDirection = "incoming") {
-    return channelIds[direction].includes(channelId);
+    return channelTargets[direction]?.has(channelId) ?? false;
 }
 
-async function loadChannelIds() {
-    const [incoming, outgoing] = await DataStore.getMany<string[]>(
+function getTargetLanguage(channelId: string, direction: ChannelDirection) {
+    return channelTargets[direction]?.get(channelId) || settings.store[TARGET_LANGUAGE_SETTINGS[direction]];
+}
+
+function readChannelTargets(stored: ChannelTargets | string[] | undefined): ChannelTargets {
+    if (stored instanceof Map) return stored;
+    return new Map(Array.isArray(stored) ? stored.map(id => [id, ""]) : []);
+}
+
+function loadChannelTargets() {
+    return channelTargetsLoad ??= DataStore.getMany<ChannelTargets | string[]>(
         [CHANNEL_STORE_KEYS.incoming, CHANNEL_STORE_KEYS.outgoing],
-    );
-    channelIds.incoming = Array.isArray(incoming) ? incoming : [];
-    channelIds.outgoing = Array.isArray(outgoing) ? outgoing : [];
+    ).then(([incoming, outgoing]) => {
+        channelTargets.incoming = readChannelTargets(incoming);
+        channelTargets.outgoing = readChannelTargets(outgoing);
+        emitChange();
+    }, () => {
+        channelTargetsLoad = undefined;
+        showToast({ text: "Could not load auto-translate channels.", variant: "critical" });
+    });
+}
+
+function saveChannelTargets(direction: ChannelDirection, targets: ChannelTargets) {
+    channelTargets[direction] = targets;
+    void DataStore.set(CHANNEL_STORE_KEYS[direction], targets).catch(() => {
+        showToast({ text: "Could not save auto-translate channels.", variant: "critical" });
+    });
     emitChange();
 }
 
 function toggleChannel(channelId: string, direction: ChannelDirection) {
-    const ids = channelIds[direction];
-    channelIds[direction] = ids.includes(channelId)
-        ? ids.filter(id => id !== channelId)
-        : [...ids, channelId];
-    void DataStore.set(CHANNEL_STORE_KEYS[direction], channelIds[direction]);
-    emitChange();
+    const targets = channelTargets[direction];
+    if (!targets) return;
+
+    const next = new Map(targets);
+    if (next.has(channelId)) next.delete(channelId);
+    else next.set(channelId, "");
+    saveChannelTargets(direction, next);
+}
+
+function setChannelTargetLanguage(channelId: string, direction: ChannelDirection, language: string) {
+    const targets = channelTargets[direction];
+    if (!targets?.has(channelId) || targets.get(channelId) === language) return;
+
+    saveChannelTargets(direction, new Map(targets).set(channelId, language));
 }
 
 type CachedTranslation = {
@@ -196,8 +240,8 @@ const queue: Array<{
 let activeTranslations = 0;
 let pluginStartedAt = Date.now();
 
-function cacheKey(message: Message, content: string) {
-    return `${message.id}:${content}:${settings.store.targetLanguage}`;
+function cacheKey(message: Message, content: string, targetLanguage: string) {
+    return `${message.id}:${content}:${targetLanguage}`;
 }
 
 async function loadTranslationCache() {
@@ -434,7 +478,7 @@ function isUsefulText(text: string): boolean {
     return /[\p{L}]/u.test(normalized);
 }
 
-function shouldTranslateMessage(message: Message, content: string): boolean {
+function shouldTranslateMessage(message: Message, content: string, targetLanguage: string): boolean {
     if (!isUsefulText(content)) return false;
 
     if (
@@ -444,7 +488,7 @@ function shouldTranslateMessage(message: Message, content: string): boolean {
 
     if (
         settings.store.translateOnlyForeignText &&
-        looksLikeTargetLanguage(content, settings.store.targetLanguage)
+        looksLikeTargetLanguage(content, targetLanguage)
     ) return false;
 
     const currentUser = UserStore.getCurrentUser();
@@ -494,8 +538,7 @@ async function doTranslation(content: string, key: string, targetLanguage: strin
     return result;
 }
 
-function getTranslation(message: Message, content: string) {
-    const key = cacheKey(message, content);
+function getTranslation(key: string, content: string, targetLanguage: string) {
     const cached = getCached(key);
     if (cached) return Promise.resolve(cached);
 
@@ -505,7 +548,7 @@ function getTranslation(message: Message, content: string) {
     const promise = new Promise<TranslationValue>((resolve, reject) => {
         queue.push({
             key,
-            targetLanguage: settings.store.targetLanguage,
+            targetLanguage,
             content,
             resolve,
             reject,
@@ -521,11 +564,6 @@ function getTranslation(message: Message, content: string) {
 
 function getContent(message: Message): string {
     return message.content?.trim() ?? "";
-}
-
-function getCachedForMessage(message: Message, content = getContent(message)): TranslationValue | null {
-    if (!content) return null;
-    return getCached(cacheKey(message, content));
 }
 
 function invalidateMessageTranslations(messageId: string) {
@@ -580,7 +618,16 @@ function handleMessageDeleteBulk({ ids, channelId }: { ids?: string[]; channelId
 
 const originalVisibility = new Map<string, boolean>();
 const replaceOriginalListeners = new Set<() => void>();
-let replaceOriginalPatchActive = false;
+const replacementBodies = new Map<string, number>();
+
+const translationFilters = [
+    "translateOwnMessages",
+    "translateBots",
+    "minLength",
+    "translateOnlyForeignText",
+    "ignoreNonText",
+    "onlyNewMessages",
+] as const;
 
 function emitReplaceOriginalChange() {
     replaceOriginalListeners.forEach(listener => listener());
@@ -591,17 +638,54 @@ function addReplaceOriginalListener(listener: () => void) {
     return () => { replaceOriginalListeners.delete(listener); };
 }
 
-function markReplaceOriginalPatchActive() {
-    if (!replaceOriginalPatchActive) {
-        replaceOriginalPatchActive = true;
+function registerReplacementBody(messageId: string) {
+    replacementBodies.set(messageId, (replacementBodies.get(messageId) ?? 0) + 1);
+    emitReplaceOriginalChange();
+
+    return () => {
+        const remaining = (replacementBodies.get(messageId) ?? 1) - 1;
+        if (remaining) replacementBodies.set(messageId, remaining);
+        else replacementBodies.delete(messageId);
         emitReplaceOriginalChange();
-    }
+    };
 }
 
 function toggleOriginal(message: Message) {
     const messageId = message.id;
     originalVisibility.set(messageId, !(originalVisibility.get(messageId) ?? false));
     emitReplaceOriginalChange();
+}
+
+function getReplacementText(message: Message, targetLanguage: string) {
+    const content = getContent(message);
+    const text = cache.get(cacheKey(message, content, targetLanguage))?.text;
+    if (!text?.trim() || text.trim() === content || !shouldTranslateMessage(message, content, targetLanguage)) return null;
+    return text;
+}
+
+function TranslatedBadgeColorSetting() {
+    const { translatedBadgeColor } = settings.use(["translatedBadgeColor"]);
+
+    return (
+        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <Text tag="span" weight="semibold">Translated Badge Color</Text>
+                <input
+                    type="color"
+                    value={translatedBadgeColor || "#5865f2"}
+                    onChange={event => { settings.store.translatedBadgeColor = event.currentTarget.value; }}
+                />
+            </label>
+            <Button
+                size="small"
+                variant="secondary"
+                disabled={!translatedBadgeColor}
+                onClick={() => { settings.store.translatedBadgeColor = ""; }}
+            >
+                Use Default
+            </Button>
+        </div>
+    );
 }
 
 function ReplaceOriginalContent({
@@ -611,42 +695,53 @@ function ReplaceOriginalContent({
     message: Message;
     original: React.ReactNode;
 }) {
-    const pluginSettings = settings.use(["replaceOriginal", "targetLanguage"]);
+    const { replaceOriginal, translatedBadgeColor } = settings.use([
+        "replaceOriginal",
+        "targetLanguage",
+        "translatedBadgeColor",
+        ...translationFilters,
+    ]);
     const enabled = React.useSyncExternalStore(addListener, () => isEnabled(message.channel_id));
-    const [, forceUpdate] = React.useReducer(x => x + 1, 0);
+    const targetLanguage = React.useSyncExternalStore(addListener, () => getTargetLanguage(message.channel_id, "incoming"));
+    const text = React.useSyncExternalStore(addReplaceOriginalListener, () =>
+        replaceOriginal && enabled && !originalVisibility.get(message.id) ? getReplacementText(message, targetLanguage) : null
+    );
+    React.useEffect(() => registerReplacementBody(message.id), [message.id]);
 
-    React.useEffect(() => addReplaceOriginalListener(forceUpdate), []);
-    React.useEffect(markReplaceOriginalPatchActive, []);
-
-    if (!pluginSettings.replaceOriginal || !enabled) {
-        return <>{original}</>;
-    }
-
-    if (originalVisibility.get(message.id)) {
-        return <>{original}</>;
-    }
-
-    const content = getContent(message);
-    const result = getCachedForMessage(message, content);
-
-    if (!result?.text || result.text.trim() === content) {
-        return <>{original}</>;
-    }
+    if (!text) return <>{original}</>;
 
     return (
-        <div
-            style={{
-                color: "var(--text-normal)",
-                fontFamily: "var(--font-primary)",
-                fontSize: 16,
-                lineHeight: "1.375",
-                fontWeight: 400,
-                whiteSpace: "pre-wrap",
-                overflowWrap: "break-word",
-            }}
-        >
-            {Parser.parse(result.text)}
-        </div>
+        <>
+            {Parser.parse(text)}
+            <Tooltip
+                text={<span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content}</span>}
+                aria-label={`Translated. Original message: ${message.content}`}
+            >
+                {tooltipProps => (
+                    <Text
+                        {...tooltipProps}
+                        tag="span"
+                        tabIndex={0}
+                        size="xs"
+                        weight="semibold"
+                        defaultColor={false}
+                        style={{
+                            display: "inline-block",
+                            marginInline: 6,
+                            padding: "1px 5px",
+                            borderRadius: 4,
+                            color: translatedBadgeColor
+                                ? `color-mix(in srgb, ${translatedBadgeColor} 25%, var(--text-default))`
+                                : "var(--text-brand, var(--text-default))",
+                            backgroundColor: `color-mix(in srgb, ${translatedBadgeColor || "var(--brand-500)"} 14%, transparent)`,
+                            cursor: "help",
+                        }}
+                    >
+                        Translated
+                    </Text>
+                )}
+            </Tooltip>
+        </>
     );
 }
 
@@ -665,19 +760,16 @@ function TranslationAccessory({ message }: { message: Message }) {
     const pluginSettings = settings.use([
         "replaceOriginal",
         "showLabel",
-        "translateOwnMessages",
-        "translateBots",
         "targetLanguage",
-        "minLength",
-        "translateOnlyForeignText",
-        "ignoreNonText",
-        "onlyNewMessages",
+        ...translationFilters,
     ]);
 
     const enabled = React.useSyncExternalStore(addListener, () => isEnabled(message.channel_id));
+    const targetLanguage = React.useSyncExternalStore(addListener, () => getTargetLanguage(message.channel_id, "incoming"));
     const content = getContent(message);
-    const [result, setResult] = React.useState<TranslationValue | null>(null);
-    const canReplaceOriginal = React.useSyncExternalStore(addReplaceOriginalListener, () => replaceOriginalPatchActive);
+    const key = cacheKey(message, content, targetLanguage);
+    const [result, setResult] = React.useState<{ key: string; text: string; } | null>(null);
+    const hasReplacementBody = React.useSyncExternalStore(addReplaceOriginalListener, () => replacementBodies.has(message.id));
 
 
     React.useEffect(() => {
@@ -691,10 +783,10 @@ function TranslationAccessory({ message }: { message: Message }) {
 
         if (!enabled || !content) return;
 
-        if (!shouldTranslateMessage(message, content)) return;
+        if (!shouldTranslateMessage(message, content, targetLanguage)) return;
 
-        getTranslation(message, content)
-            .then(value => {
+        getTranslation(key, content, targetLanguage)
+            .then(({ text }) => {
                 if (cancelled) return;
 
                 const currentRevision = messageRevisions.get(message.id) ?? 0;
@@ -713,7 +805,7 @@ function TranslationAccessory({ message }: { message: Message }) {
                     return;
                 }
 
-                setResult(value);
+                setResult({ key, text });
                 emitReplaceOriginalChange();
             })
             .catch(() => {
@@ -728,19 +820,20 @@ function TranslationAccessory({ message }: { message: Message }) {
         message.channel_id,
         enabled,
         content,
+        key,
+        targetLanguage,
         pluginSettings.translateOwnMessages,
         pluginSettings.translateBots,
-        pluginSettings.targetLanguage,
         pluginSettings.minLength,
         pluginSettings.translateOnlyForeignText,
         pluginSettings.ignoreNonText,
         pluginSettings.onlyNewMessages,
     ]);
 
-    if (!enabled || !result?.text) return null;
+    if (!enabled || result?.key !== key || !result.text) return null;
 
     const original = content;
-    if (pluginSettings.replaceOriginal && canReplaceOriginal) {
+    if (pluginSettings.replaceOriginal && hasReplacementBody) {
         return null;
     }
     if (result.text.trim() === original) return null;
@@ -758,7 +851,7 @@ function TranslationAccessory({ message }: { message: Message }) {
                 lineHeight: 1.35,
             }}
         >
-            {pluginSettings.showLabel && !pluginSettings.replaceOriginal && (
+            {(pluginSettings.showLabel || pluginSettings.replaceOriginal) && (
                 <div
                     style={{
                         color: "var(--text-muted)",
@@ -766,7 +859,7 @@ function TranslationAccessory({ message }: { message: Message }) {
                         marginBottom: 2,
                     }}
                 >
-                    Translation
+                    {pluginSettings.replaceOriginal ? "Translated" : "Translation"}
                 </div>
             )}
             {Parser.parse(result.text)}
@@ -775,10 +868,16 @@ function TranslationAccessory({ message }: { message: Message }) {
 }
 
 function ChannelManager({ direction }: { direction: ChannelDirection }) {
-    const ids = React.useSyncExternalStore(addListener, () => channelIds[direction]);
+    const targets = React.useSyncExternalStore(addListener, () => channelTargets[direction]);
     const selectedChannelId = useStateFromStores([SelectedChannelStore], () => SelectedChannelStore.getChannelId());
-    const currentChannelAdded = Boolean(selectedChannelId && ids.includes(selectedChannelId));
+    const currentChannelAdded = Boolean(selectedChannelId && targets?.has(selectedChannelId));
     const { autoTranslate } = translateSettings.use(["autoTranslate"]);
+    const settingKey = TARGET_LANGUAGE_SETTINGS[direction];
+    const defaultLanguage = settings.use([settingKey])[settingKey];
+    const defaultLabel = languageOptions.find(option => option.value === defaultLanguage)?.label ?? defaultLanguage;
+    const targetOptions = [{ label: `Default (${defaultLabel})`, value: "" }, ...languageOptions];
+
+    React.useEffect(() => { void loadChannelTargets(); }, []);
 
     function addCurrentChannel() {
         if (selectedChannelId && !isEnabled(selectedChannelId, direction)) {
@@ -788,7 +887,7 @@ function ChannelManager({ direction }: { direction: ChannelDirection }) {
 
     const groups = new Map<string, { name: string; ids: string[] }>();
 
-    for (const id of ids) {
+    for (const id of targets?.keys() ?? []) {
         const channel = ChannelStore.getChannel(id);
         const guildId = channel?.guild_id ?? "direct";
         const guildName = channel?.guild_id
@@ -812,7 +911,7 @@ function ChannelManager({ direction }: { direction: ChannelDirection }) {
 
             <div style={{ marginTop: 8, marginBottom: 12 }}>
                 <Button
-                    disabled={!selectedChannelId || currentChannelAdded}
+                    disabled={!targets || !selectedChannelId || currentChannelAdded}
                     onClick={addCurrentChannel}
                 >
                     {currentChannelAdded ? "Current channel already added" : "Add current channel"}
@@ -836,14 +935,29 @@ function ChannelManager({ direction }: { direction: ChannelDirection }) {
                                 <div
                                     key={id}
                                     style={{
-                                        display: "flex",
+                                        display: "grid",
+                                        gridTemplateColumns: "minmax(0, 1fr) minmax(0, 170px) auto",
                                         alignItems: "center",
-                                        justifyContent: "space-between",
                                         padding: "7px 0",
                                         gap: 12,
                                     }}
                                 >
-                                    <Text size="sm">{name}</Text>
+                                    <Text
+                                        size="sm"
+                                        title={name}
+                                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                    >
+                                        {name}
+                                    </Text>
+                                    <div role="group" aria-label={`${direction} target language for ${name}`}>
+                                        <Select
+                                            options={targetOptions}
+                                            isSelected={value => targets?.get(id) === value}
+                                            serialize={value => String(value)}
+                                            select={value => setChannelTargetLanguage(id, direction, value)}
+                                            closeOnSelect
+                                        />
+                                    </div>
                                     <Button
                                         size="small"
                                         onClick={() => toggleChannel(id, direction)}
@@ -861,7 +975,7 @@ function ChannelManager({ direction }: { direction: ChannelDirection }) {
 }
 
 const channelContextPatch: NavContextMenuPatchCallback = (children, { channel }: { channel: { id: string; name?: string; guild_id?: string | null } }) => {
-    if (!channel?.id) return;
+    if (!channel?.id || !channelTargets.incoming || !channelTargets.outgoing) return;
 
     const group = findGroupChildrenByChildId("mark-channel-read", children)
         ?? findGroupChildrenByChildId("mute-channel", children);
@@ -897,10 +1011,11 @@ export default definePlugin({
 
     patches: [
         {
-            find: /childrenMessageContent:\i,onMouseMove:/,
+            find: /location:\i\.\i\.WITH_CONTENT/,
             replacement: {
-                match: /(?<=childrenMessageContent:)(\i)(?=,onMouseMove:)/,
-                replace: "$self.renderMessageContent($1,arguments[0]?.message)",
+                // Replace the default text slot and leave explicit children and the edited indicator in place.
+                match: /(?<=\?\?)(\i\((\i),\i\))(?=,\(0,\i\.jsx\)\(\i\.\i,\{message:\2,compact:\i,location:\i\.\i\.WITH_CONTENT\}\))/,
+                replace: "$self.renderMessageContent($1,$2)",
             },
         },
     ],
@@ -928,11 +1043,16 @@ export default definePlugin({
 
     async onBeforeMessageSend(channelId, message, { alsoForwardToChannelId }) {
         if (translateSettings.store.autoTranslate || !isEnabled(channelId, "outgoing")) return;
-        if (alsoForwardToChannelId && !isEnabled(alsoForwardToChannelId, "outgoing")) return;
         if (!message.content?.trim()) return;
 
+        const targetLanguage = getTargetLanguage(channelId, "outgoing");
+        if (alsoForwardToChannelId && (
+            !isEnabled(alsoForwardToChannelId, "outgoing") ||
+            getTargetLanguage(alsoForwardToChannelId, "outgoing") !== targetLanguage
+        )) return;
+
         try {
-            const { text } = await requestTranslation("sent", message.content, settings.store.outgoingTargetLanguage);
+            const { text } = await requestTranslation("sent", message.content, targetLanguage);
             if (text?.trim()) {
                 message.content = text;
                 return;
@@ -947,14 +1067,12 @@ export default definePlugin({
     messagePopoverButton: {
         icon: TranslateIcon,
         render(message: Message) {
-            if (!settings.store.replaceOriginal || !replaceOriginalPatchActive) return null;
+            if (!settings.store.replaceOriginal || !replacementBodies.has(message.id)) return null;
             if (!isEnabled(message.channel_id)) return null;
-
-            const content = getContent(message);
-            if (!content) return null;
+            if (!getReplacementText(message, getTargetLanguage(message.channel_id, "incoming"))) return null;
 
             return {
-                label: originalVisibility.get(message.id) ? "Hide original" : "Show original",
+                label: originalVisibility.get(message.id) ? "Show translation" : "Show original",
                 icon: TranslateIcon,
                 onClick: () => toggleOriginal(message),
             };
@@ -963,21 +1081,23 @@ export default definePlugin({
 
     async start() {
         pluginStartedAt = Date.now();
-        await loadChannelIds();
+        await loadChannelTargets();
         await loadTranslationCache();
     },
 
     stop() {
         originalVisibility.clear();
+        replacementBodies.clear();
+        emitReplaceOriginalChange();
         replaceOriginalListeners.clear();
-        replaceOriginalPatchActive = false;
         messageRevisions.clear();
         cache.clear();
         pending.clear();
         queue.length = 0;
         activeTranslations = 0;
-        channelIds.incoming = [];
-        channelIds.outgoing = [];
+        delete channelTargets.incoming;
+        delete channelTargets.outgoing;
+        channelTargetsLoad = undefined;
         listeners.clear();
     },
 });
