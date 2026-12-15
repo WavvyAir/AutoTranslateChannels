@@ -23,12 +23,58 @@ import {
     Parser,
     React,
     SelectedChannelStore,
+    showToast,
     UserStore,
+    useStateFromStores,
 } from "@webpack/common";
 
-const STORE_KEY = "AutoTranslateChannels_channelIds";
+const CHANNEL_STORE_KEYS = {
+    incoming: "AutoTranslateChannels_channelIds",
+    outgoing: "AutoTranslateChannels_outgoingChannelIds",
+};
+
+type ChannelDirection = keyof typeof CHANNEL_STORE_KEYS;
+
+const languageOptions = [
+    { label: "Russian", value: "ru" },
+    { label: "English", value: "en" },
+    { label: "Deutsch", value: "de" },
+    { label: "Français", value: "fr" },
+    { label: "Español", value: "es" },
+    { label: "Italiano", value: "it" },
+    { label: "Português", value: "pt" },
+    { label: "Polski", value: "pl" },
+    { label: "Українська", value: "uk" },
+    { label: "Türkçe", value: "tr" },
+    { label: "Nederlands", value: "nl" },
+    { label: "Čeština", value: "cs" },
+    { label: "Svenska", value: "sv" },
+    { label: "中文", value: "zh-CN" },
+    { label: "日本語", value: "ja" },
+    { label: "한국어", value: "ko" },
+];
 
 const settings = definePluginSettings({
+    targetLanguage: {
+        type: OptionType.SELECT,
+        displayName: "Incoming Target Language",
+        description: "Language used to display translations of incoming messages",
+        options: languageOptions.map(option => ({ ...option, default: option.value === "ru" })),
+    },
+    incomingChannels: {
+        type: OptionType.COMPONENT,
+        component: () => <ChannelManager direction="incoming" />,
+    },
+    outgoingTargetLanguage: {
+        type: OptionType.SELECT,
+        displayName: "Outgoing Target Language",
+        description: "Language to translate your messages into before sending in selected channels",
+        options: languageOptions.map(option => ({ ...option, default: option.value === "es" })),
+    },
+    outgoingChannels: {
+        type: OptionType.COMPONENT,
+        component: () => <ChannelManager direction="outgoing" />,
+    },
     replaceOriginal: {
         type: OptionType.BOOLEAN,
         description: "Show the translation instead of the original message",
@@ -79,28 +125,6 @@ const settings = definePluginSettings({
         description: "Translate only messages sent after the plugin started",
         default: true,
     },
-    targetLanguage: {
-        type: OptionType.SELECT,
-        description: "Language to translate messages into",
-        options: [
-            { label: "Russian", value: "ru", default: true },
-            { label: "English", value: "en" },
-            { label: "Deutsch", value: "de" },
-            { label: "Français", value: "fr" },
-            { label: "Español", value: "es" },
-            { label: "Italiano", value: "it" },
-            { label: "Português", value: "pt" },
-            { label: "Polski", value: "pl" },
-            { label: "Українська", value: "uk" },
-            { label: "Türkçe", value: "tr" },
-            { label: "Nederlands", value: "nl" },
-            { label: "Čeština", value: "cs" },
-            { label: "Svenska", value: "sv" },
-            { label: "中文", value: "zh-CN" },
-            { label: "日本語", value: "ja" },
-            { label: "한국어", value: "ko" },
-        ],
-    },
     translateOwnMessages: {
         type: OptionType.BOOLEAN,
         description: "Translate your own messages",
@@ -118,7 +142,7 @@ const settings = definePluginSettings({
     },
 });
 
-let channelIds: string[] = [];
+const channelIds: Record<ChannelDirection, string[]> = { incoming: [], outgoing: [] };
 const listeners = new Set<() => void>();
 
 function emitChange() {
@@ -130,28 +154,26 @@ function addListener(listener: () => void) {
     return () => { listeners.delete(listener); };
 }
 
-function isEnabled(channelId: string) {
-    return channelIds.includes(channelId);
+function isEnabled(channelId: string, direction: ChannelDirection = "incoming") {
+    return channelIds[direction].includes(channelId);
 }
 
 async function loadChannelIds() {
-    const stored = await DataStore.get<string[]>(STORE_KEY);
-    channelIds = Array.isArray(stored) ? stored : [];
+    const [incoming, outgoing] = await DataStore.getMany<string[]>(
+        [CHANNEL_STORE_KEYS.incoming, CHANNEL_STORE_KEYS.outgoing],
+    );
+    channelIds.incoming = Array.isArray(incoming) ? incoming : [];
+    channelIds.outgoing = Array.isArray(outgoing) ? outgoing : [];
     emitChange();
 }
 
-function saveChannelIds(ids: string[]) {
-    channelIds = [...new Set(ids)];
-    void DataStore.set(STORE_KEY, channelIds);
+function toggleChannel(channelId: string, direction: ChannelDirection) {
+    const ids = channelIds[direction];
+    channelIds[direction] = ids.includes(channelId)
+        ? ids.filter(id => id !== channelId)
+        : [...ids, channelId];
+    void DataStore.set(CHANNEL_STORE_KEYS[direction], channelIds[direction]);
     emitChange();
-}
-
-function toggleChannel(channelId: string) {
-    if (isEnabled(channelId)) {
-        saveChannelIds(channelIds.filter(id => id !== channelId));
-    } else {
-        saveChannelIds([...channelIds, channelId]);
-    }
 }
 
 type CachedTranslation = {
@@ -446,27 +468,28 @@ function runQueue() {
     }
 }
 
-function requestTranslation(content: string, targetLanguage: string): Promise<TranslationValue> {
+function requestTranslation(kind: "received" | "sent", content: string, targetLanguage: string): Promise<TranslationValue> {
     const { service } = translateSettings.store;
     const isDeepL = !IS_WEB && (service === "deepl" || service === "deepl-pro");
     const output = isDeepL
         ? ({ en: "en-us", pt: "pt-pt", "zh-CN": "zh-hans" }[targetLanguage] ?? targetLanguage)
-        : targetLanguage;
-    const previousOutput = translateSettings.store.receivedOutput;
+        : !IS_WEB && service === "kagi" && targetLanguage === "zh-CN" ? "zh_cn" : targetLanguage;
+    const outputKey = `${kind}Output` as const;
+    const previousOutput = translateSettings.store[outputKey];
 
     // Translate captures the language synchronously before returning its promise.
     try {
-        translateSettings.store.receivedOutput = output;
-        return translate("received", content);
+        translateSettings.store[outputKey] = output;
+        return translate(kind, content);
     } finally {
         if (translateSettings.store.service === service) {
-            translateSettings.store.receivedOutput = previousOutput;
+            translateSettings.store[outputKey] = previousOutput;
         }
     }
 }
 
 async function doTranslation(content: string, key: string, targetLanguage: string) {
-    const result = await requestTranslation(content, targetLanguage);
+    const result = await requestTranslation("received", content, targetLanguage);
     putCache(key, result, content, targetLanguage);
     return result;
 }
@@ -751,22 +774,21 @@ function TranslationAccessory({ message }: { message: Message }) {
     );
 }
 
-function ChannelManager() {
-    const [, forceUpdate] = React.useReducer(x => x + 1, 0);
-
-    React.useEffect(() => addListener(forceUpdate), []);
-
-    const selectedChannelId = SelectedChannelStore.getChannelId();
+function ChannelManager({ direction }: { direction: ChannelDirection }) {
+    const ids = React.useSyncExternalStore(addListener, () => channelIds[direction]);
+    const selectedChannelId = useStateFromStores([SelectedChannelStore], () => SelectedChannelStore.getChannelId());
+    const currentChannelAdded = Boolean(selectedChannelId && ids.includes(selectedChannelId));
+    const { autoTranslate } = translateSettings.use(["autoTranslate"]);
 
     function addCurrentChannel() {
-        if (selectedChannelId && !isEnabled(selectedChannelId)) {
-            toggleChannel(selectedChannelId);
+        if (selectedChannelId && !isEnabled(selectedChannelId, direction)) {
+            toggleChannel(selectedChannelId, direction);
         }
     }
 
     const groups = new Map<string, { name: string; ids: string[] }>();
 
-    for (const id of channelIds) {
+    for (const id of ids) {
         const channel = ChannelStore.getChannel(id);
         const guildId = channel?.guild_id ?? "direct";
         const guildName = channel?.guild_id
@@ -780,16 +802,20 @@ function ChannelManager() {
 
     return (
         <div style={{ marginTop: 12 }}>
-            <Text weight="bold">Auto-translate channels</Text>
+            <Text weight="bold">{direction === "incoming" ? "Incoming channels" : "Outgoing channels"}</Text>
+
+            {direction === "outgoing" && autoTranslate && (
+                <Text size="sm">
+                    Turn off global Auto-Translate in the Translate plugin to use outgoing channel translation.
+                </Text>
+            )}
 
             <div style={{ marginTop: 8, marginBottom: 12 }}>
                 <Button
-                    disabled={!selectedChannelId || isEnabled(selectedChannelId)}
+                    disabled={!selectedChannelId || currentChannelAdded}
                     onClick={addCurrentChannel}
                 >
-                    {selectedChannelId && isEnabled(selectedChannelId)
-                        ? "Current channel already added"
-                        : "Add current channel"}
+                    {currentChannelAdded ? "Current channel already added" : "Add current channel"}
                 </Button>
             </div>
 
@@ -820,7 +846,7 @@ function ChannelManager() {
                                     <Text size="sm">{name}</Text>
                                     <Button
                                         size="small"
-                                        onClick={() => toggleChannel(id)}
+                                        onClick={() => toggleChannel(id, direction)}
                                     >
                                         Remove
                                     </Button>
@@ -842,20 +868,23 @@ const channelContextPatch: NavContextMenuPatchCallback = (children, { channel }:
 
     if (!group) return;
 
-    const enabled = isEnabled(channel.id);
-
     group.push(
         <Menu.MenuItem
             id="auto-translate-channel"
-            label={enabled ? "Disable auto-translate" : "Enable auto-translate"}
-            action={() => toggleChannel(channel.id)}
+            label={isEnabled(channel.id, "incoming") ? "Disable incoming translation" : "Enable incoming translation"}
+            action={() => toggleChannel(channel.id, "incoming")}
+        />,
+        <Menu.MenuItem
+            id="auto-translate-outgoing-channel"
+            label={isEnabled(channel.id, "outgoing") ? "Disable outgoing translation" : "Enable outgoing translation"}
+            action={() => toggleChannel(channel.id, "outgoing")}
         />,
     );
 };
 
 export default definePlugin({
     name: "AutoTranslateChannels",
-    description: "Automatically translates messages in selected Discord channels.",
+    description: "Automatically translates incoming and outgoing messages in selected Discord channels.",
     tags: ["Chat", "Utility"],
     authors: [
         { name: "GaapJagen", id: 298466559033344008n },
@@ -865,8 +894,6 @@ export default definePlugin({
     dependencies: ["Translate"],
 
     settings,
-
-    settingsAboutComponent: () => <ChannelManager />,
 
     patches: [
         {
@@ -897,6 +924,24 @@ export default definePlugin({
         return (
             <TranslationAccessory message={message} />
         );
+    },
+
+    async onBeforeMessageSend(channelId, message, { alsoForwardToChannelId }) {
+        if (translateSettings.store.autoTranslate || !isEnabled(channelId, "outgoing")) return;
+        if (alsoForwardToChannelId && !isEnabled(alsoForwardToChannelId, "outgoing")) return;
+        if (!message.content?.trim()) return;
+
+        try {
+            const { text } = await requestTranslation("sent", message.content, settings.store.outgoingTargetLanguage);
+            if (text?.trim()) {
+                message.content = text;
+                return;
+            }
+            showToast({ text: "Translation returned no text. Your message was kept as a draft.", variant: "critical" });
+        } catch {
+            // Translate already displays backend errors.
+        }
+        return { cancel: true };
     },
 
     messagePopoverButton: {
@@ -931,7 +976,8 @@ export default definePlugin({
         pending.clear();
         queue.length = 0;
         activeTranslations = 0;
-        channelIds = [];
+        channelIds.incoming = [];
+        channelIds.outgoing = [];
         listeners.clear();
     },
 });
