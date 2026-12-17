@@ -8,9 +8,10 @@ AutoTranslateChannels is an unofficial Vencord userplugin with separate channel 
 
 - Automatic translation of incoming messages in selected Discord channels
 - Translate your outgoing message text before sending in selected channels
+- See the target language in the message bar while drafting an outgoing translation
 - Independent incoming and outgoing target languages, with per-channel overrides
 - Replace the displayed message text with its translation and a **Translated** label
-- Preview the original message by hovering over the **Translated** badge
+- Hover over the **Translated** badge to preview the original, or click it to keep the original open for copying
 - Translate only messages that are not already in the selected target language
 - 16 target languages
 - Minimum message length filter
@@ -138,17 +139,19 @@ The default language used to display translations in **Incoming channels**.
 
 The default language used to translate your messages when you press Send in **Outgoing channels**. It uses the outgoing source language configured in Translate.
 
+When you type a message in an outgoing channel, the message bar shows the target language directly, for example **Will be translated into Español**.
+
 Turn off **Auto-Translate** in the Translate plugin to use channel-specific outgoing translation. If the translation fails, your message stays in the composer so you can retry.
 
 ### Replace Original
 
 Display the translation in place of the original message text in incoming channels. Replacement is local to your client and shows a **Translated** label.
 
-Hover over the **Translated** badge or focus it with the keyboard to preview the original text.
+Hover over the **Translated** badge or focus it with the keyboard to preview the original text. Click the badge or press Enter to open a selectable copy of the original below the translation. Activate the badge again to close it.
 
 ### Translated Badge Color
 
-Choose a custom color for the **Translated** badge. Select **Use Default** to restore Discord's purple tint.
+Choose a custom color for the **Translated** badge and the outgoing translation badge. Select **Use Default** to restore Discord's purple tint.
 
 ### Show Label
 

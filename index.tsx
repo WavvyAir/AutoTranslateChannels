@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { ChatBarButtonFactory } from "@api/ChatButtons";
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
@@ -17,6 +18,8 @@ import definePlugin, { OptionType } from "@utils/types";
 import { Message } from "@vencord/discord-types";
 import {
     ChannelStore,
+    DraftStore,
+    DraftType,
     GuildStore,
     Menu,
     MessageStore,
@@ -175,6 +178,11 @@ function isEnabled(channelId: string, direction: ChannelDirection = "incoming") 
 
 function getTargetLanguage(channelId: string, direction: ChannelDirection) {
     return channelTargets[direction]?.get(channelId) || settings.store[TARGET_LANGUAGE_SETTINGS[direction]];
+}
+
+function getOutgoingTargetLanguage(channelId: string) {
+    if (translateSettings.store.autoTranslate || !isEnabled(channelId, "outgoing")) return null;
+    return getTargetLanguage(channelId, "outgoing");
 }
 
 function readChannelTargets(stored: ChannelTargets | string[] | undefined): ChannelTargets {
@@ -688,6 +696,44 @@ function TranslatedBadgeColorSetting() {
     );
 }
 
+function getTranslationBadgeStyle(color: string): React.CSSProperties {
+    return {
+        display: "inline-block",
+        padding: "1px 5px",
+        borderRadius: 4,
+        fontFamily: "var(--font-primary)",
+        fontSize: "0.75rem",
+        fontWeight: 600,
+        lineHeight: "normal",
+        color: color
+            ? `color-mix(in srgb, ${color} 25%, var(--text-default))`
+            : "var(--text-brand, var(--text-default))",
+        backgroundColor: `color-mix(in srgb, ${color || "var(--brand-500)"} 14%, transparent)`,
+    };
+}
+
+const OutgoingTranslationBadge: ChatBarButtonFactory = ({ channel, isAnyChat, disabled, isEmpty }) => {
+    const { translatedBadgeColor } = settings.use(["translatedBadgeColor", "outgoingTargetLanguage"]);
+    translateSettings.use(["autoTranslate"]);
+    const targetLanguage = React.useSyncExternalStore(addListener, () => getOutgoingTargetLanguage(channel.id));
+    const draft = useStateFromStores(
+        [DraftStore], () => DraftStore.getDraft(channel.id, DraftType.ChannelMessage), [channel.id],
+    );
+
+    if (!isAnyChat || disabled || isEmpty || !draft?.trim() || !targetLanguage) return null;
+
+    const targetLabel = languageOptions.find(option => option.value === targetLanguage)?.label ?? targetLanguage;
+
+    return (
+        <span
+            style={{ ...getTranslationBadgeStyle(translatedBadgeColor), alignSelf: "center", whiteSpace: "nowrap" }}
+            role="status"
+        >
+            Will be translated into {targetLabel}
+        </span>
+    );
+};
+
 function ReplaceOriginalContent({
     message,
     original,
@@ -704,7 +750,10 @@ function ReplaceOriginalContent({
     const enabled = React.useSyncExternalStore(addListener, () => isEnabled(message.channel_id));
     const targetLanguage = React.useSyncExternalStore(addListener, () => getTargetLanguage(message.channel_id, "incoming"));
     const text = React.useSyncExternalStore(addReplaceOriginalListener, () =>
-        replaceOriginal && enabled && !originalVisibility.get(message.id) ? getReplacementText(message, targetLanguage) : null
+        replaceOriginal && enabled ? getReplacementText(message, targetLanguage) : null
+    );
+    const showOriginal = React.useSyncExternalStore(addReplaceOriginalListener, () =>
+        originalVisibility.get(message.id) ?? false
     );
     React.useEffect(() => registerReplacementBody(message.id), [message.id]);
 
@@ -715,32 +764,47 @@ function ReplaceOriginalContent({
             {Parser.parse(text)}
             <Tooltip
                 text={<span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message.content}</span>}
-                aria-label={`Translated. Original message: ${message.content}`}
+                shouldShow={!showOriginal}
             >
                 {tooltipProps => (
-                    <Text
+                    <button
                         {...tooltipProps}
-                        tag="span"
-                        tabIndex={0}
-                        size="xs"
-                        weight="semibold"
-                        defaultColor={false}
+                        type="button"
+                        aria-label={showOriginal ? "Translated. Hide original" : "Translated. Show original"}
+                        aria-expanded={showOriginal}
+                        onClick={event => {
+                            event.stopPropagation();
+                            tooltipProps.onClick();
+                            toggleOriginal(message);
+                        }}
                         style={{
-                            display: "inline-block",
+                            ...getTranslationBadgeStyle(translatedBadgeColor),
                             marginInline: 6,
-                            padding: "1px 5px",
-                            borderRadius: 4,
-                            color: translatedBadgeColor
-                                ? `color-mix(in srgb, ${translatedBadgeColor} 25%, var(--text-default))`
-                                : "var(--text-brand, var(--text-default))",
-                            backgroundColor: `color-mix(in srgb, ${translatedBadgeColor || "var(--brand-500)"} 14%, transparent)`,
-                            cursor: "help",
+                            border: 0,
+                            cursor: "pointer",
                         }}
                     >
                         Translated
-                    </Text>
+                    </button>
                 )}
             </Tooltip>
+            {showOriginal && (
+                <div
+                    role="group"
+                    aria-label="Original message"
+                    style={{
+                        marginBlockStart: 4,
+                        padding: "4px 8px",
+                        borderRadius: 4,
+                        backgroundColor: "var(--background-mod-subtle)",
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        userSelect: "text",
+                    }}
+                >
+                    {message.content}
+                </div>
+            )}
         </>
     );
 }
@@ -1041,15 +1105,16 @@ export default definePlugin({
         );
     },
 
-    async onBeforeMessageSend(channelId, message, { alsoForwardToChannelId }) {
-        if (translateSettings.store.autoTranslate || !isEnabled(channelId, "outgoing")) return;
-        if (!message.content?.trim()) return;
+    chatBarButton: {
+        icon: TranslateIcon,
+        render: OutgoingTranslationBadge,
+    },
 
-        const targetLanguage = getTargetLanguage(channelId, "outgoing");
-        if (alsoForwardToChannelId && (
-            !isEnabled(alsoForwardToChannelId, "outgoing") ||
-            getTargetLanguage(alsoForwardToChannelId, "outgoing") !== targetLanguage
-        )) return;
+    async onBeforeMessageSend(channelId, message, { alsoForwardToChannelId }) {
+        const targetLanguage = getOutgoingTargetLanguage(channelId);
+        if (!targetLanguage || !message.content?.trim()) return;
+
+        if (alsoForwardToChannelId && getOutgoingTargetLanguage(alsoForwardToChannelId) !== targetLanguage) return;
 
         try {
             const { text } = await requestTranslation("sent", message.content, targetLanguage);
@@ -1072,7 +1137,7 @@ export default definePlugin({
             if (!getReplacementText(message, getTargetLanguage(message.channel_id, "incoming"))) return null;
 
             return {
-                label: originalVisibility.get(message.id) ? "Show translation" : "Show original",
+                label: originalVisibility.get(message.id) ? "Hide original" : "Show original",
                 icon: TranslateIcon,
                 onClick: () => toggleOriginal(message),
             };
